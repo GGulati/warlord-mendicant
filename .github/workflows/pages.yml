@@ -1,0 +1,205 @@
+name: Pages
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Build dist]
+    types: [completed]
+  # Only use PR metadata on close. Never run PR code in the publisher.
+  pull_request_target:
+    branches: [master]
+    types: [closed]
+
+permissions: {}
+
+# Default concurrency replaces the previous pending update, even for other PRs.
+concurrency:
+  group: pages
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+      contents: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      pr: ${{ steps.plan.outputs.pr }}
+      sha: ${{ steps.plan.outputs.sha }}
+      initial: ${{ steps.plan.outputs.initial }}
+    steps:
+      - id: plan
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const repo = context.repo;
+            const run = context.payload.workflow_run;
+            const closing = context.eventName === 'pull_request_target';
+            const mode = closing ? 'cleanup' : run ? 'preview' : 'production';
+            const sha = run?.head_sha ?? context.sha;
+
+            // Recheck after taking the lock. Builds may finish out of order.
+            if (mode === 'production') {
+              const {data} = await github.rest.git.getRef({...repo, ref: 'heads/master'});
+              if (sha !== data.object.sha) return core.info('Superseded production build');
+            } else {
+              const pr = closing ? context.payload.number :
+                run.pull_requests.find(p => p.base.ref === 'master' && p.head.sha === sha)?.number;
+              if (!pr) return core.info('Build no longer associated with an open PR');
+              const {data} = await github.rest.pulls.get({...repo, pull_number: pr});
+              if (data.head.repo?.full_name !== process.env.GITHUB_REPOSITORY) return;
+              if (!closing && data.base.ref !== 'master') return;
+              if (closing ? data.state !== 'closed' : data.state !== 'open' || data.head.sha !== sha) {
+                return core.info('Superseded PR event');
+              }
+              core.setOutput('pr', pr);
+            }
+
+            try {
+              await github.rest.git.getRef({...repo, ref: 'heads/gh-pages'});
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              if (closing) return core.info('No site to clean up');
+              core.setOutput('initial', 'true');
+            }
+            core.setOutput('mode', mode);
+            core.setOutput('sha', sha);
+
+  production:
+    needs: plan
+    if: needs.plan.outputs.mode == 'production' || needs.plan.outputs.initial == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build-dist.yml
+
+  publish:
+    needs: [plan, production]
+    if: >-
+      !cancelled() && needs.plan.outputs.mode != '' &&
+      (needs.production.result == 'success' || needs.production.result == 'skipped')
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      actions: read
+      contents: write
+      pages: write
+      id-token: write
+      pull-requests: write
+    env:
+      MODE: ${{ needs.plan.outputs.mode }}
+      PR: ${{ needs.plan.outputs.pr }}
+      SHA: ${{ needs.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.plan.outputs.initial == 'true' && github.sha || 'gh-pages' }}
+          path: site
+      - if: needs.production.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: dist-${{ github.sha }}
+          path: production
+      - if: env.MODE == 'preview'
+        uses: actions/download-artifact@v8
+        with:
+          name: dist-${{ env.SHA }}
+          path: preview
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - name: Update only the requested part of the site
+        env:
+          INITIAL: ${{ needs.plan.outputs.initial }}
+        run: |
+          set -euo pipefail
+          if [[ "$INITIAL" == true ]]; then
+            git -C site switch --orphan gh-pages
+          fi
+          if [[ "$MODE" == production || "$INITIAL" == true ]]; then
+            test -s production/index.html
+            find site -mindepth 1 -maxdepth 1 ! -name .git ! -name 'pr-*' -exec rm -rf -- {} +
+            cp -R production/. site/
+            echo "$GITHUB_SHA" > site/version.txt
+          fi
+          if [[ "$MODE" != production ]]; then
+            [[ "$PR" =~ ^[1-9][0-9]*$ ]]
+            rm -rf "site/pr-$PR"
+            if [[ "$MODE" == preview ]]; then
+              test -s preview/index.html
+              # Treat the artifact as static data, never as commands or Git metadata.
+              test -z "$(find preview \( -name '.*' -o -type l \) -print -quit)"
+              mv preview "site/pr-$PR"
+              echo "$SHA" > "site/pr-$PR/version.txt"
+            fi
+          fi
+
+          cd site
+          git add -A
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                commit -m "Pages $MODE $PR at $SHA"
+            git push origin HEAD:gh-pages
+          fi
+
+      # GITHUB_TOKEN pushes don't trigger branch-based Pages builds.
+      # Deploy the full tree directly, even on a retry with no Git diff.
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          name: pages-${{ github.run_attempt }}
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: pages-${{ github.run_attempt }}
+      - name: Verify the live deployment
+        env:
+          URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          url="${URL%/}/"
+          if [[ -n "$PR" ]]; then url+="pr-$PR/"; fi
+          target="${url}version.txt"
+          if [[ "$MODE" == cleanup ]]; then target="$url"; fi
+          for i in {1..12}; do
+            code=$(curl -sS -o version -w '%{http_code}' --max-time 10 "${target}?run=$GITHUB_RUN_ID-$i") || code=000
+            if [[ "$MODE" == cleanup ]]; then
+              if [[ "$code" == 404 ]]; then exit 0; fi
+            elif [[ "$code" == 200 && "$(cat version)" == "$SHA" ]]; then
+              curl -fsS --max-time 10 "$url" -o index.html && grep -q 'assets/index.js' index.html && exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Could not verify $MODE at $url"
+          exit 1
+      - name: Update the persistent preview comment
+        if: env.MODE == 'preview'
+        uses: actions/github-script@v9
+        env:
+          URL: ${{ steps.deployment.outputs.page_url }}
+        with:
+          script: |
+            const issue_number = Number(process.env.PR);
+            const marker = '<!-- warlord-mendicant-preview -->';
+            const url = process.env.URL.replace(/\/$/, '') + '/pr-' + issue_number + '/';
+            const body = `${marker}\n[Play this preview](${url})\n\nBuilt from \`${process.env.SHA}\`.`;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number, per_page: 100
+            });
+            const existing = comments.find(c =>
+              c.user.login === 'github-actions[bot]' && c.body?.startsWith(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({...context.repo, comment_id: existing.id, body});
+            } else {
+              await github.rest.issues.createComment({...context.repo, issue_number, body});
+            }

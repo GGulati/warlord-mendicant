@@ -42,8 +42,13 @@ const getBase = () => {
     return '/';
 };
 
+const pr = process.env.PR_NUMBER?.trim();
+if (pr && !/^[1-9]\d*$/.test(pr)) {
+    throw new Error('PR_NUMBER must be a positive integer');
+}
+
 export default defineConfig({
-    base: getBase(),
+    base: pr ? `${getBase()}pr-${pr}/` : getBase(),
     plugins: [
         react(),
         phasermsg()
